@@ -140,3 +140,54 @@ var _ = Describe("MemoryMetadataRegistry files", func() {
 		})
 	})
 })
+
+var _ = Describe("MemoryMetadataRegistry attachments", func() {
+	It("isolates nested fields on writes, reads and listings", func() {
+		ctx := context.Background()
+		reg := NewMemoryMetadataRegistry()
+		file := &VectorStoreFile{
+			ID: "a", VectorStoreID: "store", FileID: "file", Status: "failed",
+			ChunkingStrategy: &ChunkingStrategy{Type: "static", Static: &StaticChunkConfig{MaxChunkSizeTokens: 800}},
+			LastError:        &FileError{Code: "interrupted"},
+		}
+		want := cloneVectorStoreFile(file)
+		Expect(reg.SaveVectorStoreFile(ctx, file)).To(Succeed())
+		mutate := func(f *VectorStoreFile) {
+			f.Status = "completed"
+			f.ChunkingStrategy.Static.MaxChunkSizeTokens = 1
+			f.LastError.Code = "modified"
+		}
+		mutate(file)
+		got, err := reg.GetVectorStoreFile(ctx, "a")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(got).To(Equal(want))
+		mutate(got)
+		listed, err := reg.ListVectorStoreFiles(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(listed).To(ConsistOf(want))
+		mutate(listed[0])
+		Expect(reg.GetVectorStoreFile(ctx, "a")).To(Equal(want))
+	})
+
+	It("enforces one attachment per store and file until deletion", func() {
+		ctx := context.Background()
+		reg := NewMemoryMetadataRegistry()
+		file := &VectorStoreFile{ID: "a", VectorStoreID: "one", FileID: "file", Status: "in_progress"}
+		Expect(reg.SaveVectorStoreFile(ctx, file)).To(Succeed())
+		file.Status = "completed"
+		Expect(reg.SaveVectorStoreFile(ctx, file)).To(Succeed())
+		Expect(reg.GetVectorStoreFile(ctx, "a")).To(Equal(file))
+		other := cloneVectorStoreFile(file)
+		other.ID = "b"
+		Expect(reg.SaveVectorStoreFile(ctx, other)).To(MatchError(ErrFileAlreadyAttached))
+		other.VectorStoreID = "two"
+		Expect(reg.SaveVectorStoreFile(ctx, other)).To(Succeed())
+		Expect(reg.DeleteVectorStoreFile(ctx, "a")).To(Succeed())
+		_, err := reg.GetVectorStoreFile(ctx, "a")
+		Expect(err).To(MatchError(ErrVectorStoreFileNotFound))
+		file.ID = "c"
+		Expect(reg.SaveVectorStoreFile(ctx, file)).To(Succeed())
+		Expect(reg.DeleteVectorStoreFilesByStore(ctx, "one")).To(Succeed())
+		Expect(reg.ListVectorStoreFiles(ctx)).To(ConsistOf(other))
+	})
+})

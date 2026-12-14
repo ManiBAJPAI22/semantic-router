@@ -22,24 +22,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 
 	"github.com/vllm-project/semantic-router/src/semantic-router/pkg/postgres"
 )
 
 const (
-	defaultStoreTableName = "vector_store_registry"
-	defaultFileTableName  = "file_registry"
+	defaultStoreTableName           = "vector_store_registry"
+	defaultFileTableName            = "file_registry"
+	defaultVectorStoreFileTableName = "vector_store_file_registry"
 )
 
-// PostgresMetadataRegistry persists VectorStore and FileRecord metadata
+// PostgresMetadataRegistry persists store, file and attachment metadata
 // in PostgreSQL tables so the router can recover its inventory on restart.
 type PostgresMetadataRegistry struct {
 	db             *sql.DB
 	storeTableName string
 	fileTableName  string
+	vsfTableName   string
 }
 
 // NewPostgresMetadataRegistry opens a Postgres connection, creates the
@@ -62,6 +65,7 @@ func NewPostgresMetadataRegistry(cfg *postgres.Config) (*PostgresMetadataRegistr
 		db:             db,
 		storeTableName: rc.TableName,
 		fileTableName:  defaultFileTableName,
+		vsfTableName:   defaultVectorStoreFileTableName,
 	}
 
 	if err := reg.createTables(ctx); err != nil {
@@ -85,7 +89,7 @@ func (r *PostgresMetadataRegistry) createTables(ctx context.Context) error {
 		expires_anchor  VARCHAR(50)  DEFAULT '',
 		expires_days    INTEGER      DEFAULT 0,
 		metadata        JSONB
-	)`, r.storeTableName)
+	)`, pq.QuoteIdentifier(strings.ToLower(r.storeTableName)))
 
 	fileQ := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
 		id         VARCHAR(255) PRIMARY KEY,
@@ -94,7 +98,7 @@ func (r *PostgresMetadataRegistry) createTables(ctx context.Context) error {
 		filename   VARCHAR(512) DEFAULT '',
 		purpose    VARCHAR(50)  DEFAULT '',
 		status     VARCHAR(50)  DEFAULT ''
-	)`, r.fileTableName)
+	)`, pq.QuoteIdentifier(r.fileTableName))
 
 	if _, err := r.db.ExecContext(ctx, storeQ); err != nil {
 		return fmt.Errorf("create %s: %w", r.storeTableName, err)
@@ -102,10 +106,27 @@ func (r *PostgresMetadataRegistry) createTables(ctx context.Context) error {
 	if _, err := r.db.ExecContext(ctx, fileQ); err != nil {
 		return fmt.Errorf("create %s: %w", r.fileTableName, err)
 	}
+
+	table := pq.QuoteIdentifier(r.vsfTableName)
+	vsfQ := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		id                VARCHAR(255) PRIMARY KEY,
+		vector_store_id   VARCHAR(255) NOT NULL,
+		file_id           VARCHAR(255) NOT NULL,
+		status            VARCHAR(50)  NOT NULL DEFAULT 'in_progress',
+		chunking_strategy JSONB,
+		created_at        BIGINT       NOT NULL,
+		last_error        JSONB,
+		UNIQUE (vector_store_id, file_id)
+	);
+	CREATE INDEX IF NOT EXISTS %s ON %s (vector_store_id);
+	CREATE INDEX IF NOT EXISTS %s ON %s (file_id)`, table,
+		pq.QuoteIdentifier("idx_"+r.vsfTableName+"_store_id"), table,
+		pq.QuoteIdentifier("idx_"+r.vsfTableName+"_file_id"), table)
+	if _, err := r.db.ExecContext(ctx, vsfQ); err != nil {
+		return fmt.Errorf("create %s: %w", r.vsfTableName, err)
+	}
 	return nil
 }
-
-// --- VectorStore CRUD ---
 
 func (r *PostgresMetadataRegistry) SaveStore(ctx context.Context, vs *VectorStore) error {
 	metaJSON, err := json.Marshal(vs.Metadata)
@@ -115,7 +136,6 @@ func (r *PostgresMetadataRegistry) SaveStore(ctx context.Context, vs *VectorStor
 
 	expiresAnchor, expiresDays := flattenExpiration(vs.ExpiresAfter)
 
-	//nolint:gosec // table name validated at construction
 	q := fmt.Sprintf(`INSERT INTO %s
 		(id, name, created_at, status, backend_type,
 		 fc_in_progress, fc_completed, fc_failed, fc_total,
@@ -127,7 +147,7 @@ func (r *PostgresMetadataRegistry) SaveStore(ctx context.Context, vs *VectorStor
 		 fc_failed=EXCLUDED.fc_failed, fc_total=EXCLUDED.fc_total,
 		 expires_anchor=EXCLUDED.expires_anchor, expires_days=EXCLUDED.expires_days,
 		 metadata=EXCLUDED.metadata
-	`, r.storeTableName)
+	`, pq.QuoteIdentifier(strings.ToLower(r.storeTableName)))
 
 	_, err = r.db.ExecContext(ctx, q,
 		vs.ID, vs.Name, vs.CreatedAt, vs.Status, vs.BackendType,
@@ -139,11 +159,10 @@ func (r *PostgresMetadataRegistry) SaveStore(ctx context.Context, vs *VectorStor
 }
 
 func (r *PostgresMetadataRegistry) GetStore(ctx context.Context, id string) (*VectorStore, error) {
-	//nolint:gosec // table name validated at construction
 	q := fmt.Sprintf(`SELECT id, name, created_at, status, backend_type,
 		fc_in_progress, fc_completed, fc_failed, fc_total,
 		expires_anchor, expires_days, metadata
-		FROM %s WHERE id = $1`, r.storeTableName)
+		FROM %s WHERE id = $1`, pq.QuoteIdentifier(strings.ToLower(r.storeTableName)))
 
 	row := r.db.QueryRowContext(ctx, q, id)
 	vs, err := scanVectorStoreRow(row)
@@ -157,11 +176,10 @@ func (r *PostgresMetadataRegistry) GetStore(ctx context.Context, id string) (*Ve
 }
 
 func (r *PostgresMetadataRegistry) ListStores(ctx context.Context) ([]*VectorStore, error) {
-	//nolint:gosec // table name validated at construction
 	q := fmt.Sprintf(`SELECT id, name, created_at, status, backend_type,
 		fc_in_progress, fc_completed, fc_failed, fc_total,
 		expires_anchor, expires_days, metadata
-		FROM %s ORDER BY created_at DESC`, r.storeTableName)
+		FROM %s ORDER BY created_at DESC`, pq.QuoteIdentifier(strings.ToLower(r.storeTableName)))
 
 	rows, err := r.db.QueryContext(ctx, q)
 	if err != nil {
@@ -181,23 +199,19 @@ func (r *PostgresMetadataRegistry) ListStores(ctx context.Context) ([]*VectorSto
 }
 
 func (r *PostgresMetadataRegistry) DeleteStore(ctx context.Context, id string) error {
-	//nolint:gosec // table name validated at construction
-	q := fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, r.storeTableName)
+	q := fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, pq.QuoteIdentifier(strings.ToLower(r.storeTableName)))
 	_, err := r.db.ExecContext(ctx, q, id)
 	return err
 }
 
-// --- FileRecord CRUD ---
-
 func (r *PostgresMetadataRegistry) SaveFile(ctx context.Context, fr *FileRecord) error {
-	//nolint:gosec // table name validated at construction
 	q := fmt.Sprintf(`INSERT INTO %s
 		(id, bytes, created_at, filename, purpose, status)
 		VALUES ($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (id) DO UPDATE SET
 		 bytes=EXCLUDED.bytes, filename=EXCLUDED.filename,
 		 purpose=EXCLUDED.purpose, status=EXCLUDED.status
-	`, r.fileTableName)
+	`, pq.QuoteIdentifier(r.fileTableName))
 
 	_, err := r.db.ExecContext(ctx, q,
 		fr.ID, fr.Bytes, fr.CreatedAt, fr.Filename, fr.Purpose, fr.Status,
@@ -206,9 +220,8 @@ func (r *PostgresMetadataRegistry) SaveFile(ctx context.Context, fr *FileRecord)
 }
 
 func (r *PostgresMetadataRegistry) GetFile(ctx context.Context, id string) (*FileRecord, error) {
-	//nolint:gosec // table name validated at construction
 	q := fmt.Sprintf(`SELECT id, bytes, created_at, filename, purpose, status
-		FROM %s WHERE id = $1`, r.fileTableName)
+		FROM %s WHERE id = $1`, pq.QuoteIdentifier(r.fileTableName))
 
 	var fr FileRecord
 	err := r.db.QueryRowContext(ctx, q, id).Scan(
@@ -225,9 +238,8 @@ func (r *PostgresMetadataRegistry) GetFile(ctx context.Context, id string) (*Fil
 }
 
 func (r *PostgresMetadataRegistry) ListFiles(ctx context.Context) ([]*FileRecord, error) {
-	//nolint:gosec // table name validated at construction
 	q := fmt.Sprintf(`SELECT id, bytes, created_at, filename, purpose, status
-		FROM %s ORDER BY created_at DESC`, r.fileTableName)
+		FROM %s ORDER BY created_at DESC`, pq.QuoteIdentifier(r.fileTableName))
 
 	rows, err := r.db.QueryContext(ctx, q)
 	if err != nil {
@@ -248,9 +260,98 @@ func (r *PostgresMetadataRegistry) ListFiles(ctx context.Context) ([]*FileRecord
 }
 
 func (r *PostgresMetadataRegistry) DeleteFile(ctx context.Context, id string) error {
-	//nolint:gosec // table name validated at construction
-	q := fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, r.fileTableName)
+	q := fmt.Sprintf(`DELETE FROM %s WHERE id = $1`, pq.QuoteIdentifier(r.fileTableName))
 	_, err := r.db.ExecContext(ctx, q, id)
+	return err
+}
+
+func optionalJSON[T any](value *T) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	return json.Marshal(value)
+}
+
+func (r *PostgresMetadataRegistry) SaveVectorStoreFile(ctx context.Context, vsf *VectorStoreFile) error {
+	strategy, err := optionalJSON(vsf.ChunkingStrategy)
+	if err != nil {
+		return fmt.Errorf("marshal chunking strategy: %w", err)
+	}
+	lastError, err := optionalJSON(vsf.LastError)
+	if err != nil {
+		return fmt.Errorf("marshal file error: %w", err)
+	}
+	q := fmt.Sprintf(`INSERT INTO %s
+		(id, vector_store_id, file_id, status, chunking_strategy, created_at, last_error)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (id) DO UPDATE SET
+		 status=EXCLUDED.status, chunking_strategy=EXCLUDED.chunking_strategy,
+		 last_error=EXCLUDED.last_error`, pq.QuoteIdentifier(r.vsfTableName))
+	_, err = r.db.ExecContext(ctx, q, vsf.ID, vsf.VectorStoreID, vsf.FileID, vsf.Status, strategy, vsf.CreatedAt, lastError)
+	var pgErr *pq.Error
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return fmt.Errorf("%w: %w", ErrFileAlreadyAttached, err)
+	}
+	return err
+}
+
+func scanVectorStoreFile(s rowScanner) (*VectorStoreFile, error) {
+	vsf := &VectorStoreFile{Object: "vector_store.file"}
+	var strategy, lastError []byte
+	if err := s.Scan(&vsf.ID, &vsf.VectorStoreID, &vsf.FileID, &vsf.Status, &strategy, &vsf.CreatedAt, &lastError); err != nil {
+		return nil, err
+	}
+	if len(strategy) > 0 && string(strategy) != "null" {
+		if err := json.Unmarshal(strategy, &vsf.ChunkingStrategy); err != nil {
+			return nil, fmt.Errorf("decode chunking strategy for %s: %w", vsf.ID, err)
+		}
+	}
+	if len(lastError) > 0 && string(lastError) != "null" {
+		if err := json.Unmarshal(lastError, &vsf.LastError); err != nil {
+			return nil, fmt.Errorf("decode file error for %s: %w", vsf.ID, err)
+		}
+	}
+	return vsf, nil
+}
+
+const selectVectorStoreFiles = `SELECT id, vector_store_id, file_id, status, chunking_strategy, created_at, last_error FROM %s`
+
+func (r *PostgresMetadataRegistry) GetVectorStoreFile(ctx context.Context, id string) (*VectorStoreFile, error) {
+	q := fmt.Sprintf(selectVectorStoreFiles+" WHERE id = $1", pq.QuoteIdentifier(r.vsfTableName))
+	vsf, err := scanVectorStoreFile(r.db.QueryRowContext(ctx, q, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %s", ErrVectorStoreFileNotFound, id)
+	}
+	return vsf, err
+}
+
+func (r *PostgresMetadataRegistry) ListVectorStoreFiles(ctx context.Context) ([]*VectorStoreFile, error) {
+	q := fmt.Sprintf(selectVectorStoreFiles, pq.QuoteIdentifier(r.vsfTableName))
+	rows, err := r.db.QueryContext(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var files []*VectorStoreFile
+	for rows.Next() {
+		vsf, err := scanVectorStoreFile(rows)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, vsf)
+	}
+	return files, rows.Err()
+}
+
+func (r *PostgresMetadataRegistry) DeleteVectorStoreFile(ctx context.Context, id string) error {
+	q := fmt.Sprintf("DELETE FROM %s WHERE id = $1", pq.QuoteIdentifier(r.vsfTableName))
+	_, err := r.db.ExecContext(ctx, q, id)
+	return err
+}
+
+func (r *PostgresMetadataRegistry) DeleteVectorStoreFilesByStore(ctx context.Context, vectorStoreID string) error {
+	q := fmt.Sprintf("DELETE FROM %s WHERE vector_store_id = $1", pq.QuoteIdentifier(r.vsfTableName))
+	_, err := r.db.ExecContext(ctx, q, vectorStoreID)
 	return err
 }
 
@@ -258,8 +359,6 @@ func (r *PostgresMetadataRegistry) DeleteFile(ctx context.Context, id string) er
 func (r *PostgresMetadataRegistry) Close() error {
 	return r.db.Close()
 }
-
-// --- helpers ---
 
 type rowScanner interface {
 	Scan(dest ...interface{}) error

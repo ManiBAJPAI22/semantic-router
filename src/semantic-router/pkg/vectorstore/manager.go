@@ -32,16 +32,17 @@ var ErrStoreNotFound = errors.New("vector store not found")
 // the metadata registry and the vector backend, and keeps an in-memory
 // index for fast lookups.
 type Manager struct {
-	backend            VectorStoreBackend
-	registry           StoreRegistry
-	writeMu            sync.Mutex
-	onStoreDeleting    func(context.Context, string) error
-	onStoreDeleted     func(string)
-	mu                 sync.RWMutex
-	stores             map[string]*VectorStore // id -> store
-	embeddingDim       int
-	defaultBackendType string
-	embeddingIdentity  string
+	backend               VectorStoreBackend
+	registry              StoreRegistry
+	writeMu               sync.Mutex
+	onStoreDeleting       func(context.Context, string) error
+	onStoreMetadataDelete func(context.Context, string) error
+	onStoreDeleted        func(string)
+	mu                    sync.RWMutex
+	stores                map[string]*VectorStore // id -> store
+	embeddingDim          int
+	defaultBackendType    string
+	embeddingIdentity     string
 }
 
 // NewManager creates a new vector store manager.
@@ -276,10 +277,11 @@ func (m *Manager) UpdateStore(ctx context.Context, id string, req UpdateStoreReq
 	return cloneVectorStore(vs), nil
 }
 
-func (m *Manager) registerLifecycleHooks(deleting func(context.Context, string) error, deleted func(string)) {
+func (m *Manager) registerLifecycleHooks(deleting, deleteMetadata func(context.Context, string) error, deleted func(string)) {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 	m.onStoreDeleting = deleting
+	m.onStoreMetadataDelete = deleteMetadata
 	m.onStoreDeleted = deleted
 }
 
@@ -304,6 +306,11 @@ func (m *Manager) DeleteStore(ctx context.Context, id string) error {
 			return fmt.Errorf("failed to delete backend collection: %w", errors.Join(err, checkErr))
 		}
 	}
+	if m.onStoreMetadataDelete != nil {
+		if err := m.onStoreMetadataDelete(ctx, id); err != nil {
+			return fmt.Errorf("delete vector store attachments: %w", err)
+		}
+	}
 	if err := m.registry.DeleteStore(ctx, id); err != nil {
 		return fmt.Errorf("delete vector store metadata: %w", err)
 	}
@@ -325,17 +332,57 @@ func (m *Manager) Backend() VectorStoreBackend {
 func (m *Manager) UpdateFileCounts(ctx context.Context, id string, fn func(*FileCounts)) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
-	m.mu.Lock()
-	vs, ok := m.stores[id]
-	if !ok {
-		m.mu.Unlock()
-		return fmt.Errorf("%w: %s", ErrStoreNotFound, id)
+	return m.updateFileCountsLocked(ctx, id, fn)
+}
+
+func (m *Manager) updateFileCountsLocked(ctx context.Context, id string, fn func(*FileCounts)) error {
+	snapshot, err := m.applyFileCountsLocked(id, fn)
+	if err != nil {
+		return err
 	}
-	fn(&vs.FileCounts)
-	snapshot := cloneVectorStore(vs)
-	m.mu.Unlock()
 	if err := m.registry.SaveStore(ctx, snapshot); err != nil {
 		return fmt.Errorf("persist vector store metadata: %w", err)
+	}
+	return nil
+}
+
+func (m *Manager) applyFileCountsLocked(id string, fn func(*FileCounts)) (*VectorStore, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	vs, ok := m.stores[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrStoreNotFound, id)
+	}
+	fn(&vs.FileCounts)
+	return cloneVectorStore(vs), nil
+}
+
+func (m *Manager) reconcileFileCounts(ctx context.Context, countsByStore map[string]FileCounts) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	m.mu.RLock()
+	var changed []*VectorStore
+	for id, vs := range m.stores {
+		counts, ok := countsByStore[id]
+		if !ok {
+			if vs.FileCounts.InProgress <= 0 {
+				continue
+			}
+			counts = vs.FileCounts
+			counts.Failed += counts.InProgress
+			counts.InProgress = 0
+		}
+		if counts != vs.FileCounts {
+			snapshot := cloneVectorStore(vs)
+			snapshot.FileCounts = counts
+			changed = append(changed, snapshot)
+		}
+	}
+	m.mu.RUnlock()
+	for _, vs := range changed {
+		if err := m.saveStore(ctx, vs); err != nil {
+			return fmt.Errorf("reconcile file counts for %s: %w", vs.ID, err)
+		}
 	}
 	return nil
 }
@@ -357,6 +404,10 @@ func (m *Manager) persistFileCountsLocked(ctx context.Context, id string, fn fun
 func (m *Manager) failQueuedFileCounts(ctx context.Context, failedByStore map[string]int) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	return m.failQueuedFileCountsLocked(ctx, failedByStore)
+}
+
+func (m *Manager) failQueuedFileCountsLocked(ctx context.Context, failedByStore map[string]int) error {
 	var errs []error
 	type snapshot struct {
 		id    string
@@ -381,6 +432,10 @@ func (m *Manager) failQueuedFileCounts(ctx context.Context, failedByStore map[st
 	m.mu.Unlock()
 
 	for _, item := range snapshots {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		if err := m.registry.SaveStore(ctx, cloneVectorStore(item.store)); err != nil {
 			errs = append(errs, fmt.Errorf("persist vector store metadata for %s: %w", item.id, err))
 		}
